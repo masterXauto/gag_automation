@@ -8,6 +8,7 @@
       3. Memuat file per tab (tabs/<nama>.lua) kalau file-nya ada
       4. Fitur bawaan: WalkSpeed & Infinite Jump (tab System & Utility)
       5. Scanner data (tab Garden) untuk persiapan fitur ESP
+      6. ESP Eggs / Fruits / Pets (tab Garden)
 
     FILE PER TAB (opsional), contoh tabs/garden.lua:
         local hub, tab = ...
@@ -202,6 +203,333 @@ function Window:Destroy()
     if charConn then charConn:Disconnect() end
     if jumpConn then jumpConn:Disconnect() end
     baseDestroy(self)
+end
+
+------------------------------------------------------------------
+-- 2d) ESP: EGGS, FRUITS, PETS (tab Garden)
+--     Label BillboardGui dipakai ulang (pool), diperbarui tiap 0,5 detik,
+--     dibatasi 25 objek terdekat per kategori agar ringan di HP.
+------------------------------------------------------------------
+local ESP_LIMIT = 25
+local ESP_DIST_MIN, ESP_DIST_MAX, ESP_DIST_STEP = 25, 500, 25
+local EGG_COLOR   = Color3.fromRGB(250, 204, 21)
+local RIPE_COLOR  = Color3.fromRGB(74, 222, 128)
+local GREEN_UNRIPE = Color3.fromRGB(148, 163, 184)
+local PET_COLOR   = Color3.fromRGB(56, 189, 248)
+
+local esp = {eggs = false, fruits = false, pets = false, mine = true, ripeOnly = false, dist = 120}
+local espRunning = false
+
+-- folder penampung label (di tempat yang sama dengan GUI)
+local espParent = Window.Gui.Parent
+local oldEsp = espParent:FindFirstChild("masterHubESP")
+if oldEsp then oldEsp:Destroy() end
+local espFolder = Instance.new("Folder")
+espFolder.Name = "masterHubESP"
+espFolder.Parent = espParent
+
+local pool = {}
+local anchorCache = setmetatable({}, {__mode = "k"})
+
+local function NewLabel()
+    local gui = Instance.new("BillboardGui")
+    gui.Size = UDim2.new(0, 150, 0, 34)
+    gui.StudsOffset = Vector3.new(0, 2.5, 0)
+    gui.AlwaysOnTop = true
+    gui.Enabled = false
+    local text = Instance.new("TextLabel")
+    text.Size = UDim2.new(1, 0, 1, 0)
+    text.BackgroundTransparency = 1
+    text.Font = Enum.Font.GothamBold
+    text.TextSize = 12
+    text.TextWrapped = true
+    text.TextStrokeTransparency = 0.4
+    text.TextColor3 = Color3.new(1, 1, 1)
+    text.Parent = gui
+    gui.Parent = espFolder
+    return {gui = gui, text = text}
+end
+
+local function AnchorPart(inst)
+    local a = anchorCache[inst]
+    if a and a.Parent then return a end
+    a = nil
+    if inst:IsA("BasePart") then
+        a = inst
+    elseif inst:IsA("Model") then
+        a = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+    end
+    anchorCache[inst] = a
+    return a
+end
+
+local function PosOf(inst)
+    if inst:IsA("BasePart") then return inst.Position end
+    if inst:IsA("Model") then return inst:GetPivot().Position end
+    return nil
+end
+
+local function FormatTime(sec)
+    sec = math.max(0, math.floor(sec))
+    if sec >= 3600 then return string.format("%dj %dm", sec // 3600, (sec % 3600) // 60) end
+    if sec >= 60 then return string.format("%dm %ds", sec // 60, sec % 60) end
+    return sec .. "s"
+end
+
+local function Assign(i, entry)
+    local lab = pool[i]
+    if not lab then
+        lab = NewLabel()
+        pool[i] = lab
+    end
+    local anchor = AnchorPart(entry.inst)
+    if not anchor then
+        lab.gui.Enabled = false
+        return
+    end
+    if lab.gui.Adornee ~= anchor then lab.gui.Adornee = anchor end
+    lab.text.Text = entry.text
+    lab.text.TextColor3 = entry.color
+    lab.gui.Enabled = true
+end
+
+local function HideFrom(startIndex)
+    for j = startIndex, #pool do pool[j].gui.Enabled = false end
+end
+
+-- farm milik pemain: slot yang punya objek ber-OWNER pemain, cadangan slot terdekat
+local ownFarm, ownByOwner, ownCheckedAt = nil, false, 0
+local function EspSlotPos(slot)
+    local sp = slot:FindFirstChild("Spawn_Point")
+    if sp and sp:IsA("BasePart") then return sp.Position end
+    local ok, cf = pcall(function() return slot:GetPivot() end)
+    if ok then return cf.Position end
+    return nil
+end
+
+local function GetOwnFarm(origin, slots)
+    local t = os.clock()
+    if ownFarm and ownFarm.Parent and (ownByOwner or t - ownCheckedAt < 5) then
+        return ownFarm
+    end
+    ownCheckedAt = t
+    ownFarm, ownByOwner = nil, false
+    for _, slot in ipairs(slots) do
+        local imp = slot:FindFirstChild("Important")
+        local obj = imp and imp:FindFirstChild("Objects_Physical")
+        if obj then
+            for _, o in ipairs(obj:GetChildren()) do
+                if o:GetAttribute("OWNER") == LocalPlayer.Name then
+                    ownFarm, ownByOwner = slot, true
+                    return ownFarm
+                end
+            end
+        end
+    end
+    local best = math.huge
+    for _, slot in ipairs(slots) do
+        local pos = EspSlotPos(slot)
+        if pos then
+            local d = (pos - origin).Magnitude
+            if d < best then best, ownFarm = d, slot end
+        end
+    end
+    return ownFarm
+end
+
+local function Tick()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then HideFrom(1) return end
+    local origin = root.Position
+    local maxD = esp.dist
+    local now = workspace:GetServerTimeNow()
+    local farmRoot = workspace:FindFirstChild("Farm")
+    local slots = farmRoot and farmRoot:GetChildren() or {}
+    local list = {}
+    local byDist = function(a, b) return a.d < b.d end
+
+    -- telur
+    if esp.eggs then
+        local found = {}
+        for _, slot in ipairs(slots) do
+            local imp = slot:FindFirstChild("Important")
+            local obj = imp and imp:FindFirstChild("Objects_Physical")
+            if obj then
+                for _, c in ipairs(obj:GetChildren()) do
+                    if c:GetAttribute("EggName") ~= nil
+                        and (not esp.mine or c:GetAttribute("OWNER") == LocalPlayer.Name) then
+                        local pos = PosOf(c)
+                        if pos then
+                            local d = (pos - origin).Magnitude
+                            if d <= maxD then found[#found + 1] = {inst = c, d = d} end
+                        end
+                    end
+                end
+            end
+        end
+        table.sort(found, byDist)
+        for i = 1, math.min(#found, ESP_LIMIT) do
+            local e = found[i]
+            local t = e.inst:GetAttribute("TimeToHatch")
+            local status = "?"
+            if type(t) == "number" then
+                status = (t > 0) and ("Menetas " .. FormatTime(t)) or "Siap menetas"
+            end
+            list[#list + 1] = {
+                inst = e.inst, color = EGG_COLOR,
+                text = tostring(e.inst:GetAttribute("EggName")) .. "\n" .. status .. " · " .. math.floor(e.d) .. " st",
+            }
+        end
+    end
+
+    -- buah (tanaman sekali panen ikut dihitung)
+    if esp.fruits then
+        local useSlots = slots
+        if esp.mine then
+            local own = GetOwnFarm(origin, slots)
+            useSlots = own and {own} or {}
+        end
+        local found = {}
+        local function Consider(inst)
+            local pos = PosOf(inst)
+            if not pos then return end
+            local d = (pos - origin).Magnitude
+            if d > maxD then return end
+            local done = inst:GetAttribute("DoneGrowTime")
+            local remaining = type(done) == "number" and (done - now) or nil
+            if esp.ripeOnly and remaining and remaining > 0 then return end
+            found[#found + 1] = {inst = inst, d = d, remaining = remaining}
+        end
+        for _, slot in ipairs(useSlots) do
+            local imp = slot:FindFirstChild("Important")
+            local plants = imp and imp:FindFirstChild("Plants_Physical")
+            if plants then
+                for _, plant in ipairs(plants:GetChildren()) do
+                    local fruits = plant:FindFirstChild("Fruits")
+                    if fruits then
+                        for _, fr in ipairs(fruits:GetChildren()) do Consider(fr) end
+                    elseif not plant:FindFirstChild("Fruit_Spawn") then
+                        Consider(plant)
+                    end
+                end
+            end
+        end
+        table.sort(found, byDist)
+        for i = 1, math.min(#found, ESP_LIMIT) do
+            local e = found[i]
+            local w = e.inst:FindFirstChild("Weight")
+            local v = e.inst:FindFirstChild("Variant")
+            local weightText = (w and w:IsA("NumberValue")) and string.format(" %.2f kg", w.Value) or ""
+            local parts = {}
+            if v and v:IsA("StringValue") and v.Value ~= "" and v.Value ~= "Normal" then
+                parts[#parts + 1] = "[" .. v.Value .. "]"
+            end
+            local ripe = (e.remaining == nil) or e.remaining <= 0
+            if e.remaining ~= nil then
+                parts[#parts + 1] = ripe and "Matang" or ("Matang " .. FormatTime(e.remaining))
+            end
+            parts[#parts + 1] = math.floor(e.d) .. " st"
+            list[#list + 1] = {
+                inst = e.inst, color = ripe and RIPE_COLOR or GREEN_UNRIPE,
+                text = e.inst.Name .. weightText .. "\n" .. table.concat(parts, " · "),
+            }
+        end
+    end
+
+    -- pet
+    if esp.pets then
+        local pp = workspace:FindFirstChild("PetsPhysical")
+        local found = {}
+        if pp then
+            for _, mover in ipairs(pp:GetChildren()) do
+                local owner = mover:GetAttribute("OWNER")
+                if not esp.mine or owner == LocalPlayer.Name then
+                    local pos = PosOf(mover)
+                    if pos then
+                        local d = (pos - origin).Magnitude
+                        if d <= maxD then found[#found + 1] = {inst = mover, d = d, owner = owner} end
+                    end
+                end
+            end
+        end
+        table.sort(found, byDist)
+        for i = 1, math.min(#found, ESP_LIMIT) do
+            local e = found[i]
+            list[#list + 1] = {
+                inst = e.inst, color = PET_COLOR,
+                text = "Pet\n" .. tostring(e.owner or "?") .. " · " .. math.floor(e.d) .. " st",
+            }
+        end
+    end
+
+    local used = 0
+    for _, entry in ipairs(list) do
+        used += 1
+        Assign(used, entry)
+    end
+    HideFrom(used + 1)
+end
+
+local function StartEspLoop()
+    if espRunning then return end
+    espRunning = true
+    task.spawn(function()
+        while espRunning and (esp.eggs or esp.fruits or esp.pets) and espFolder.Parent do
+            local ok, err = pcall(Tick)
+            if not ok then warn("[masterHub] ESP error: " .. tostring(err)) end
+            task.wait(0.5)
+        end
+        espRunning = false
+        HideFrom(1)
+    end)
+end
+
+-- UI
+local espSec = tabs["Garden"]:AddSection("ESP", "Eggs, Fruits & Pets", true)
+espSec:AddToggle("ESP Eggs", false, function(on)
+    esp.eggs = on
+    if on then StartEspLoop() end
+end)
+espSec:AddToggle("ESP Fruits", false, function(on)
+    esp.fruits = on
+    if on then StartEspLoop() end
+end)
+espSec:AddToggle("ESP Pets", false, function(on)
+    esp.pets = on
+    if on then StartEspLoop() end
+end)
+espSec:AddToggle("Hanya milik saya", true, function(on)
+    esp.mine = on
+    ownCheckedAt = 0
+end)
+espSec:AddToggle("Buah: hanya yang matang", false, function(on)
+    esp.ripeOnly = on
+end)
+
+local distLabel = espSec:AddLabel("")
+local function UpdateDistLabel()
+    distLabel:Set("Jarak maksimum: " .. esp.dist .. " studs")
+end
+UpdateDistLabel()
+espSec:AddButtonRow({
+    {Text = "Jarak -" .. ESP_DIST_STEP, Callback = function()
+        esp.dist = math.max(ESP_DIST_MIN, esp.dist - ESP_DIST_STEP)
+        UpdateDistLabel()
+    end},
+    {Text = "Jarak +" .. ESP_DIST_STEP, Callback = function()
+        esp.dist = math.min(ESP_DIST_MAX, esp.dist + ESP_DIST_STEP)
+        UpdateDistLabel()
+    end},
+})
+
+-- saat UI ditutup: hentikan ESP dan hapus semua label
+local baseDestroyEsp = Window.Destroy
+function Window:Destroy()
+    espRunning = false
+    esp.eggs, esp.fruits, esp.pets = false, false, false
+    if espFolder then espFolder:Destroy() end
+    baseDestroyEsp(self)
 end
 
 ------------------------------------------------------------------
