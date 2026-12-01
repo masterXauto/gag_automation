@@ -7,6 +7,7 @@
       2. Membuat grup dan 15 tab sidebar (semua tab kosong)
       3. Memuat file per tab (tabs/<nama>.lua) kalau file-nya ada
       4. Fitur bawaan: WalkSpeed & Infinite Jump (tab System & Utility)
+      5. Scanner data (tab Garden) untuk persiapan fitur ESP
 
     FILE PER TAB (opsional), contoh tabs/garden.lua:
         local hub, tab = ...
@@ -202,6 +203,200 @@ function Window:Destroy()
     if jumpConn then jumpConn:Disconnect() end
     baseDestroy(self)
 end
+
+------------------------------------------------------------------
+-- 2c) SCANNER DATA (tab Garden) - persiapan fitur ESP
+--     Menyalin daftar objek game ke clipboard supaya bisa ditempel ke chat.
+------------------------------------------------------------------
+local NEARBY_RADIUS = 60      -- jarak (studs) untuk "Scan Sekitar"
+local MAX_CHARS = 14000       -- batas panjang hasil agar mudah ditempel
+local KEYWORDS = {"egg", "pet", "fruit", "plant", "crop", "seed", "harvest"}
+
+-- true kalau objek bagian dari karakter pemain (diabaikan)
+local function IsPlayerCharacterPart(inst)
+    local cur = inst
+    while cur and cur ~= workspace do
+        if cur:IsA("Model") and Players:GetPlayerFromCharacter(cur) then return true end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function AttrText(inst)
+    local ok, attrs = pcall(function() return inst:GetAttributes() end)
+    if not ok or next(attrs) == nil then return "" end
+    local parts = {}
+    for k, v in pairs(attrs) do
+        if #parts >= 8 then parts[#parts + 1] = "..." break end
+        parts[#parts + 1] = k .. "=" .. string.sub(tostring(v), 1, 24)
+    end
+    return " attrs{" .. table.concat(parts, ", ") .. "}"
+end
+
+local function ChildText(inst)
+    local kids = inst:GetChildren()
+    if #kids == 0 then return "" end
+    local parts = {}
+    for i = 1, math.min(#kids, 6) do
+        local kid = kids[i]
+        local text = kid.Name .. ":" .. kid.ClassName
+        if kid:IsA("ValueBase") then text = text .. "=" .. string.sub(tostring(kid.Value), 1, 24) end
+        parts[i] = text
+    end
+    return " kids(" .. #kids .. ")[" .. table.concat(parts, ", ") .. (#kids > 6 and ", ..." or "") .. "]"
+end
+
+local function Describe(inst)
+    return inst:GetFullName() .. " [" .. inst.ClassName .. "]" .. AttrText(inst) .. ChildText(inst)
+end
+
+-- scan 1: struktur Workspace + pencarian kata kunci (egg, pet, fruit, dst)
+local function ScanStructure()
+    local out = {
+        "== masterHub SCAN STRUKTUR ==",
+        "PlaceId: " .. tostring(game.PlaceId),
+        "",
+        "-- Workspace (2 tingkat) --",
+    }
+    for _, child in ipairs(workspace:GetChildren()) do
+        if not child:IsA("Terrain") and not child:IsA("Camera") and not Players:GetPlayerFromCharacter(child) then
+            local kids = child:GetChildren()
+            out[#out + 1] = child.Name .. " [" .. child.ClassName .. "] kids=" .. #kids
+            for i = 1, math.min(#kids, 12) do
+                out[#out + 1] = "    " .. kids[i].Name .. " [" .. kids[i].ClassName .. "] kids=" .. #kids[i]:GetChildren()
+            end
+            if #kids > 12 then out[#out + 1] = "    ... +" .. (#kids - 12) .. " lagi" end
+        end
+    end
+
+    local matches = {}
+    for _, kw in ipairs(KEYWORDS) do matches[kw] = {count = 0, samples = {}, names = {}, parents = {}} end
+
+    local n = 0
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        n += 1
+        if n % 1500 == 0 then task.wait() end
+        if inst:IsA("Model") or inst:IsA("BasePart") or inst:IsA("Folder") then
+            local lname = string.lower(inst.Name)
+            for _, kw in ipairs(KEYWORDS) do
+                if string.find(lname, kw, 1, true) and not IsPlayerCharacterPart(inst) then
+                    local m = matches[kw]
+                    m.count += 1
+                    if #m.samples < 10 and not m.names[inst.Name] then
+                        m.names[inst.Name] = true
+                        m.samples[#m.samples + 1] = Describe(inst)
+                    end
+                    local pn = inst.Parent and inst.Parent:GetFullName() or "?"
+                    m.parents[pn] = (m.parents[pn] or 0) + 1
+                end
+            end
+        end
+    end
+
+    out[#out + 1] = ""
+    out[#out + 1] = "-- Pencarian kata kunci (total objek Workspace: " .. n .. ") --"
+    for _, kw in ipairs(KEYWORDS) do
+        local m = matches[kw]
+        out[#out + 1] = ""
+        out[#out + 1] = '"' .. kw .. '": ' .. m.count .. " cocok"
+        if m.count > 0 then
+            local plist = {}
+            for pn, c in pairs(m.parents) do plist[#plist + 1] = {pn = pn, c = c} end
+            table.sort(plist, function(a, b) return a.c > b.c end)
+            for i = 1, math.min(#plist, 8) do
+                out[#out + 1] = "  lokasi: " .. plist[i].pn .. " (x" .. plist[i].c .. ")"
+            end
+            for _, line in ipairs(m.samples) do out[#out + 1] = "  contoh: " .. line end
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+-- scan 2: objek di sekitar karakter (berdiri dekat telur / buah / pet)
+local function ScanNearby()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+    local origin = root.Position
+
+    local found = {}
+    local n = 0
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        n += 1
+        if n % 1500 == 0 then task.wait() end
+        local pos
+        if inst:IsA("Model") then
+            local ok, cf = pcall(function() return inst:GetPivot() end)
+            if ok then pos = cf.Position end
+        elseif inst:IsA("BasePart") and not inst:IsA("Terrain")
+            and not (inst.Parent and inst.Parent:IsA("Model")) and inst.Size.Magnitude < 150 then
+            pos = inst.Position
+        end
+        if pos then
+            local d = (pos - origin).Magnitude
+            if d <= NEARBY_RADIUS and not IsPlayerCharacterPart(inst) then
+                found[#found + 1] = {d = d, inst = inst}
+            end
+        end
+    end
+    table.sort(found, function(a, b) return a.d < b.d end)
+
+    local out = {
+        "== masterHub SCAN SEKITAR ==",
+        "PlaceId: " .. tostring(game.PlaceId),
+        "Radius: " .. NEARBY_RADIUS .. " studs | ditemukan: " .. #found .. " objek (tampil 45 terdekat)",
+        "",
+    }
+    for i = 1, math.min(#found, 45) do
+        out[#out + 1] = string.format("%.0f studs | %s", found[i].d, Describe(found[i].inst))
+    end
+    return table.concat(out, "\n")
+end
+
+-- kirim hasil: clipboard -> file -> console
+local function Deliver(text, label)
+    local total = #text
+    if total > MAX_CHARS then
+        text = string.sub(text, 1, MAX_CHARS) .. "\n...[dipotong, total " .. total .. " karakter]"
+    end
+    if setclipboard then
+        setclipboard(text)
+        Window:Notify(label .. " disalin (" .. #text .. " karakter)")
+    elseif writefile then
+        pcall(writefile, "masterHub_scan.txt", text)
+        Window:Notify(label .. " disimpan ke masterHub_scan.txt")
+    else
+        print(text)
+        Window:Notify("Hasil dicetak di console")
+    end
+end
+
+local scanning = false
+local function RunScan(label, fn)
+    if scanning then
+        Window:Notify("Scan masih berjalan...")
+        return
+    end
+    scanning = true
+    Window:Notify("Memindai, mohon tunggu...")
+    local ok, result = pcall(fn)
+    scanning = false
+    if ok and result then
+        Deliver(result, label)
+    elseif ok then
+        Window:Notify("Karakter belum siap")
+    else
+        warn("[masterHub] scan gagal: " .. tostring(result))
+        Window:Notify("Scan gagal, lihat console")
+    end
+end
+
+local scanner = tabs["Garden"]:AddSection("Scanner Data", "Untuk Membuat ESP", true)
+scanner:AddLabel("Berdiri dekat telur, buah, atau pet, lalu tekan Scan Sekitar. Hasil disalin ke clipboard, tempel ke chat. Scan Struktur cukup sekali.")
+scanner:AddButtonRow({
+    {Text = "Scan Sekitar",  Callback = function() RunScan("Scan Sekitar", ScanNearby) end},
+    {Text = "Scan Struktur", Callback = function() RunScan("Scan Struktur", ScanStructure) end},
+})
 
 ------------------------------------------------------------------
 -- 3) MUAT FILE PER TAB (jika ada)
