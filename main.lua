@@ -353,11 +353,226 @@ local function ScanNearby()
     return table.concat(out, "\n")
 end
 
+-- scan 3: detail lengkap (pemilik farm, atribut buah/tanaman, pet, data pemain)
+local function AttrFull(inst)
+    local ok, attrs = pcall(function() return inst:GetAttributes() end)
+    if not ok or next(attrs) == nil then return "" end
+    local keys = {}
+    for k in pairs(attrs) do keys[#keys + 1] = k end
+    table.sort(keys)
+    local parts = {}
+    for _, k in ipairs(keys) do
+        parts[#parts + 1] = k .. "=" .. string.sub(tostring(attrs[k]), 1, 40)
+    end
+    return " attrs{" .. table.concat(parts, ", ") .. "}"
+end
+
+local function ValueText(inst)
+    if inst:IsA("ValueBase") then
+        return "=" .. string.sub(tostring(inst.Value), 1, 40)
+    end
+    if inst:IsA("TextLabel") or inst:IsA("TextButton") then
+        return ' text="' .. string.sub(inst.Text, 1, 40) .. '"'
+    end
+    return ""
+end
+
+-- cetak objek + anak-anaknya (semua atribut, nilai ValueBase)
+local function Dump(out, inst, depth, maxDepth, cap)
+    local pad = string.rep("  ", depth)
+    local kids = inst:GetChildren()
+    local tail = ""
+    if depth >= maxDepth and #kids > 0 then tail = " kids(" .. #kids .. ")" end
+    out[#out + 1] = pad .. inst.Name .. " [" .. inst.ClassName .. "]" .. ValueText(inst) .. AttrFull(inst) .. tail
+    if depth < maxDepth then
+        for i = 1, math.min(#kids, cap) do
+            Dump(out, kids[i], depth + 1, maxDepth, cap)
+        end
+        if #kids > cap then out[#out + 1] = pad .. "  ... +" .. (#kids - cap) .. " lagi" end
+    end
+end
+
+local function Try(out, title, fn)
+    out[#out + 1] = ""
+    out[#out + 1] = "-- " .. title .. " --"
+    local ok, err = pcall(fn)
+    if not ok then out[#out + 1] = "(gagal: " .. tostring(err) .. ")" end
+end
+
+local function SlotPos(slot)
+    local sp = slot:FindFirstChild("Spawn_Point")
+    if sp and sp:IsA("BasePart") then return sp.Position end
+    local ok, cf = pcall(function() return slot:GetPivot() end)
+    if ok then return cf.Position end
+    return nil
+end
+
+local function ScanDetail()
+    local out = {
+        "== masterHub SCAN DETAIL ==",
+        "PlaceId: " .. tostring(game.PlaceId),
+        "Pemain: " .. LocalPlayer.Name .. " (" .. LocalPlayer.UserId .. ")",
+        "os.time: " .. os.time() .. " | ServerTimeNow: " .. string.format("%.0f", workspace:GetServerTimeNow()),
+    }
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local origin = root and root.Position
+    local nearest
+
+    Try(out, "FARM (semua slot)", function()
+        local farmRoot = workspace:FindFirstChild("Farm")
+        if not farmRoot then out[#out + 1] = "Workspace.Farm tidak ada" return end
+        local slots = farmRoot:GetChildren()
+        local best = math.huge
+        for i, slot in ipairs(slots) do
+            local pos = SlotPos(slot)
+            local d = (pos and origin) and (pos - origin).Magnitude or -1
+            if d >= 0 and d < best then
+                best = d
+                nearest = slot
+            end
+            local names = {}
+            for _, k in ipairs(slot:GetChildren()) do
+                if #names < 30 then names[#names + 1] = k.Name end
+            end
+            out[#out + 1] = string.format("Farm #%d | jarak %.0f studs |%s", i, d, AttrFull(slot))
+            out[#out + 1] = "   isi: " .. table.concat(names, ", ")
+        end
+        nearest = nearest or slots[1]
+        out[#out + 1] = "Farm terdekat: #" .. tostring(table.find(slots, nearest))
+    end)
+
+    Try(out, "OWNERTAG (penanda pemilik?)", function()
+        for _, child in ipairs(workspace:GetChildren()) do
+            if child.Name == "OwnerTag" then
+                local okc, cf = pcall(function() return child:GetPivot() end)
+                local d = (okc and origin) and (cf.Position - origin).Magnitude or -1
+                out[#out + 1] = string.format("jarak %.0f studs:", d)
+                Dump(out, child, 1, 4, 6)
+            end
+        end
+    end)
+
+    Try(out, "IMPORTANT (farm terdekat)", function()
+        local imp = nearest and nearest:FindFirstChild("Important")
+        if not imp then out[#out + 1] = "tidak ditemukan" return end
+        Dump(out, imp, 0, 1, 20)
+        local pd = imp:FindFirstChild("Plants_Data")
+        if pd then
+            out[#out + 1] = "[Plants_Data]"
+            Dump(out, pd, 0, 2, 3)
+        end
+    end)
+
+    Try(out, "TELUR (Objects_Physical farm terdekat)", function()
+        local imp = nearest and nearest:FindFirstChild("Important")
+        local obj = imp and imp:FindFirstChild("Objects_Physical")
+        if not obj then out[#out + 1] = "tidak ditemukan" return end
+        Dump(out, obj, 0, 2, 6)
+    end)
+
+    Try(out, "TANAMAN & BUAH (sampel farm terdekat)", function()
+        local imp = nearest and nearest:FindFirstChild("Important")
+        local plants = imp and imp:FindFirstChild("Plants_Physical")
+        if not plants then out[#out + 1] = "tidak ditemukan" return end
+        local all = plants:GetChildren()
+        out[#out + 1] = "Jumlah tanaman: " .. #all
+
+        local withFruits, plain, variantObj = {}, nil, nil
+        local seen = {}
+        for _, plant in ipairs(all) do
+            local fruits = plant:FindFirstChild("Fruits")
+            if fruits then
+                if #withFruits < 2 and not seen[plant.Name] then
+                    seen[plant.Name] = true
+                    table.insert(withFruits, plant)
+                end
+                if not variantObj then
+                    for _, fr in ipairs(fruits:GetChildren()) do
+                        local v = fr:FindFirstChild("Variant")
+                        if v and v:IsA("StringValue") and v.Value ~= "Normal" then
+                            variantObj = fr
+                            break
+                        end
+                    end
+                end
+            elseif not plain then
+                plain = plant
+            end
+            if not variantObj then
+                local v = plant:FindFirstChild("Variant")
+                if v and v:IsA("StringValue") and v.Value ~= "Normal" then variantObj = plant end
+            end
+        end
+
+        for _, plant in ipairs(withFruits) do
+            out[#out + 1] = "[tanaman berbuah] " .. plant.Name
+            Dump(out, plant, 0, 1, 14)
+            local grow = plant:FindFirstChild("Grow")
+            if grow then
+                out[#out + 1] = "[isi Grow]"
+                Dump(out, grow, 0, 1, 6)
+            end
+            local fruits = plant:FindFirstChild("Fruits")
+            local fr = fruits and fruits:GetChildren()[1]
+            if fr then
+                out[#out + 1] = "[buah] " .. fr.Name
+                Dump(out, fr, 0, 2, 12)
+            end
+        end
+        if plain then
+            out[#out + 1] = "[tanaman sekali panen] " .. plain.Name
+            Dump(out, plain, 0, 1, 14)
+        end
+        if variantObj then
+            out[#out + 1] = "[sampel Variant bukan Normal] " .. variantObj:GetFullName()
+            Dump(out, variantObj, 0, 1, 14)
+        else
+            out[#out + 1] = "(belum ada buah/tanaman dengan Variant selain Normal)"
+        end
+    end)
+
+    Try(out, "PET (PetsPhysical)", function()
+        local pp = workspace:FindFirstChild("PetsPhysical")
+        if not pp then out[#out + 1] = "tidak ada" return end
+        local movers = pp:GetChildren()
+        out[#out + 1] = "Jumlah PetMover: " .. #movers
+        for i = 1, math.min(#movers, 8) do
+            out[#out + 1] = "  " .. movers[i].Name .. AttrFull(movers[i])
+        end
+        if movers[1] then Dump(out, movers[1], 0, 2, 8) end
+    end)
+
+    Try(out, "BACKPACK & TOOL DIPEGANG", function()
+        local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
+        if bp then
+            out[#out + 1] = "Jumlah item Backpack: " .. #bp:GetChildren()
+            Dump(out, bp, 0, 1, 12)
+        end
+        local held = char and char:FindFirstChildOfClass("Tool")
+        if held then
+            out[#out + 1] = "[tool dipegang]"
+            Dump(out, held, 0, 1, 10)
+        end
+    end)
+
+    Try(out, "DATA PEMAIN (LocalPlayer)", function()
+        Dump(out, LocalPlayer, 0, 1, 25)
+    end)
+
+    Try(out, "REPLICATEDSTORAGE", function()
+        Dump(out, game:GetService("ReplicatedStorage"), 0, 1, 45)
+    end)
+
+    return table.concat(out, "\n")
+end
+
 -- kirim hasil: clipboard -> file -> console
-local function Deliver(text, label)
+local function Deliver(text, label, limit)
+    limit = limit or MAX_CHARS
     local total = #text
-    if total > MAX_CHARS then
-        text = string.sub(text, 1, MAX_CHARS) .. "\n...[dipotong, total " .. total .. " karakter]"
+    if total > limit then
+        text = string.sub(text, 1, limit) .. "\n...[dipotong, total " .. total .. " karakter]"
     end
     if setclipboard then
         setclipboard(text)
@@ -372,7 +587,7 @@ local function Deliver(text, label)
 end
 
 local scanning = false
-local function RunScan(label, fn)
+local function RunScan(label, fn, limit)
     if scanning then
         Window:Notify("Scan masih berjalan...")
         return
@@ -382,7 +597,7 @@ local function RunScan(label, fn)
     local ok, result = pcall(fn)
     scanning = false
     if ok and result then
-        Deliver(result, label)
+        Deliver(result, label, limit)
     elseif ok then
         Window:Notify("Karakter belum siap")
     else
@@ -392,11 +607,14 @@ local function RunScan(label, fn)
 end
 
 local scanner = tabs["Garden"]:AddSection("Scanner Data", "Untuk Membuat ESP", true)
-scanner:AddLabel("Berdiri dekat telur, buah, atau pet, lalu tekan Scan Sekitar. Hasil disalin ke clipboard, tempel ke chat. Scan Struktur cukup sekali.")
+scanner:AddLabel("Hasil scan disalin ke clipboard, lalu tempel ke chat. Scan Struktur dan Scan Detail cukup sekali. Scan Detail paling baik dijalankan di dalam farm sendiri.")
 scanner:AddButtonRow({
     {Text = "Scan Sekitar",  Callback = function() RunScan("Scan Sekitar", ScanNearby) end},
     {Text = "Scan Struktur", Callback = function() RunScan("Scan Struktur", ScanStructure) end},
 })
+scanner:AddButton("Scan Detail (farm, buah, pet, pemilik)", function()
+    RunScan("Scan Detail", ScanDetail, 24000)
+end)
 
 ------------------------------------------------------------------
 -- 3) MUAT FILE PER TAB (jika ada)
