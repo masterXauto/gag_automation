@@ -6,6 +6,7 @@
       1. Memuat MasterHubUI.lua dari GitHub
       2. Membuat grup dan 15 tab sidebar (semua tab kosong)
       3. Memuat file per tab (tabs/<nama>.lua) kalau file-nya ada
+      4. Fitur bawaan: WalkSpeed & Infinite Jump (tab System & Utility)
 
     FILE PER TAB (opsional), contoh tabs/garden.lua:
         local hub, tab = ...
@@ -94,6 +95,112 @@ for _, group in ipairs(SIDEBAR) do
     for _, name in ipairs(group.Tabs) do
         tabs[name] = Window:AddTab(name)
     end
+end
+
+------------------------------------------------------------------
+-- 2b) FITUR BAWAAN: WALKSPEED & INFINITE JUMP (tab System & Utility)
+------------------------------------------------------------------
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+
+local MIN_SPEED, MAX_SPEED, SPEED_STEP = 16, 200, 10
+local speedValue = 32      -- nilai awal saat WalkSpeed dinyalakan
+local speedEnabled = false
+local originalSpeed = 16   -- kecepatan asli karakter, dipulihkan saat dimatikan
+local jumpEnabled = false
+local speedConn, charConn, jumpConn
+
+local function GetHumanoid()
+    local char = LocalPlayer.Character
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+-- pasang kecepatan baru; simpan kecepatan asli kalau belum diubah script ini
+local function ApplyToHumanoid(hum)
+    if hum.WalkSpeed ~= speedValue then originalSpeed = hum.WalkSpeed end
+    hum.WalkSpeed = speedValue
+end
+
+-- jaga WalkSpeed tetap sesuai nilai (game kadang mengembalikannya)
+local function BindHumanoid(hum)
+    if speedConn then speedConn:Disconnect() end
+    if speedEnabled then ApplyToHumanoid(hum) end
+    speedConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+        if speedEnabled and hum.WalkSpeed ~= speedValue then
+            hum.WalkSpeed = speedValue
+        end
+    end)
+end
+
+-- pasang ulang otomatis setiap karakter respawn
+local function OnCharacter(char)
+    local hum = char:WaitForChild("Humanoid", 10)
+    if hum then BindHumanoid(hum) end
+end
+if LocalPlayer.Character then task.spawn(OnCharacter, LocalPlayer.Character) end
+charConn = LocalPlayer.CharacterAdded:Connect(function(char)
+    task.spawn(OnCharacter, char)
+end)
+
+-- Infinite Jump: JumpRequest aktif untuk spasi (PC) dan tombol lompat (HP)
+jumpConn = UIS.JumpRequest:Connect(function()
+    if not jumpEnabled then return end
+    local hum = GetHumanoid()
+    if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+end)
+
+-- UI di tab System & Utility
+local movement = tabs["System & Utility"]:AddSection("Movement", "WalkSpeed & Infinite Jump", true)
+
+local speedLabel = movement:AddLabel("")
+local function UpdateSpeedLabel()
+    speedLabel:Set("Kecepatan: " .. speedValue .. " (default 16)")
+end
+UpdateSpeedLabel()
+
+local function SetSpeed(v)
+    speedValue = math.clamp(v, MIN_SPEED, MAX_SPEED)
+    UpdateSpeedLabel()
+    if speedEnabled then
+        local hum = GetHumanoid()
+        if hum then hum.WalkSpeed = speedValue end
+    end
+end
+
+movement:AddToggle("WalkSpeed", false, function(on)
+    speedEnabled = on
+    local hum = GetHumanoid()
+    if not hum then return end
+    if on then
+        BindHumanoid(hum) -- sekaligus memasang kecepatan
+    else
+        hum.WalkSpeed = originalSpeed
+    end
+end)
+
+movement:AddButtonRow({
+    {Text = "-" .. SPEED_STEP, Callback = function() SetSpeed(speedValue - SPEED_STEP) end},
+    {Text = "Reset",           Callback = function() SetSpeed(MIN_SPEED) end},
+    {Text = "+" .. SPEED_STEP, Callback = function() SetSpeed(speedValue + SPEED_STEP) end},
+})
+
+movement:AddToggle("Infinite Jump", false, function(on)
+    jumpEnabled = on
+end)
+
+-- saat UI ditutup: matikan fitur, pulihkan kecepatan, putus koneksi
+local baseDestroy = Window.Destroy
+function Window:Destroy()
+    if speedEnabled then
+        local hum = GetHumanoid()
+        if hum then pcall(function() hum.WalkSpeed = originalSpeed end) end
+    end
+    speedEnabled, jumpEnabled = false, false
+    if speedConn then speedConn:Disconnect() end
+    if charConn then charConn:Disconnect() end
+    if jumpConn then jumpConn:Disconnect() end
+    baseDestroy(self)
 end
 
 ------------------------------------------------------------------
